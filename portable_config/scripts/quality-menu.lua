@@ -151,20 +151,54 @@ do
     opts.columns_audio = parse_columns(opts.columns_audio)
 end
 
-local function reload_resume()
-    local reload_duration = mp.get_property_native('duration')
-    local time_pos = mp.get_property('time-pos')
+local reload
 
-    mp.command('playlist-play-index current')
+local function playlist_entry_id()
+    local pos = mp.get_property_number('playlist-pos', -1)
+    if pos >= 0 then return mp.get_property_number('playlist/' .. pos .. '/id') end
+end
 
-    if reload_duration and reload_duration > 0 and time_pos then
-        local function seeker()
-            mp.commandv('seek', time_pos, 'absolute+exact')
-            mp.unregister_event(seeker)
-        end
-        mp.register_event('file-loaded', seeker)
+local function request_reload(pending, index)
+    reload = pending
+    if not mp.commandv('playlist-play-index', tostring(index)) then
+        reload = nil
+        if pending.on_failure then pending.on_failure() end
     end
 end
+
+local function reload_resume(on_failure)
+    local id = playlist_entry_id()
+    if not id then return end
+    local position = mp.get_property_bool('seekable', false) and mp.get_property_number('time-pos')
+    request_reload({id = id, path = mp.get_property('path'), position = position, on_failure = on_failure}, 'current')
+end
+
+mp.register_event('file-loaded', function()
+    local pending = reload
+    reload = nil
+    if pending and pending.started and playlist_entry_id() == pending.id
+        and mp.get_property('path') == pending.path and pending.position
+        and mp.get_property_bool('seekable', false) then
+        mp.commandv('seek', pending.position, 'absolute+exact')
+    end
+end)
+
+mp.register_event('end-file', function(event)
+    local pending = reload
+    if not pending or not pending.started or event.playlist_entry_id ~= pending.id then return end
+    reload = nil
+    if event.reason ~= 'error' or not pending.on_failure then return end
+    pending.on_failure()
+    pending.on_failure, pending.started = nil, nil
+
+    if playlist_entry_id() == pending.id then return request_reload(pending, 'current') end
+    -- mpv clears playlist-pos when the last entry fails but keeps the entry.
+    -- Leave an already selected replacement alone.
+    if mp.get_property_number('playlist-pos', -1) ~= -1 then return end
+    for i, item in ipairs(mp.get_property_native('playlist', {})) do
+        if item.id == pending.id then return request_reload(pending, i - 1) end
+    end
+end)
 
 local states = {
     video_menu = { type = 'video', type_capitalized = 'Video', name = 'video_menu', is_video = true },
@@ -462,6 +496,7 @@ end
 local function format_string(video_id, audio_id, video_formats, audio_formats)
     video_id = video_id or ''
     audio_id = audio_id or ''
+    local auto_audio = audio_id == ''
 
     -- If both are empty (Auto), restore the configured format from mpv.conf
     if #video_id == 0 and #audio_id == 0 then
@@ -483,7 +518,10 @@ local function format_string(video_id, audio_id, video_formats, audio_formats)
     end
 
     if #video_id > 0 and #audio_id > 0 then
-        return video_id .. '+' .. audio_id
+        local selector = video_id .. '+' .. audio_id
+        local height = auto_audio and video_id:match('^bestvideo%[height<=(%d+)%]$')
+        if height then selector = selector .. '/best[height<=' .. height .. ']' end
+        return selector
     elseif #video_id > 0 then
         return video_id
     elseif #audio_id > 0 then
@@ -498,10 +536,18 @@ local function set_format(url, video_format, audio_format)
         url_data[url] = {}
         for k, v in pairs(opts.predefined_data) do url_data[url][k] = v end
     end
-    if (url_data[url].video_active_id ~= video_format or url_data[url].audio_active_id ~= audio_format) then
-        url_data[url].video_active_id = video_format
-        url_data[url].audio_active_id = audio_format
-        if url == mp.get_property('path') then reload_resume() end
+    local data = url_data[url]
+    local previous_video, previous_audio = data.video_active_id, data.audio_active_id
+    if previous_video ~= video_format or previous_audio ~= audio_format then
+        data.video_active_id = video_format
+        data.audio_active_id = audio_format
+        if url == get_url() then
+            reload_resume(function()
+                data.video_active_id = previous_video
+                data.audio_active_id = previous_audio
+                mp.osd_message('Selected format unavailable. Restored previous quality.', 3)
+            end)
+        end
     end
 end
 
@@ -1164,9 +1210,17 @@ function audio_formats_toggle() toggle_menu(states.audio_menu) end
 
 mp.add_key_binding(nil, 'video_formats_toggle', video_formats_toggle)
 mp.add_key_binding(nil, 'audio_formats_toggle', audio_formats_toggle)
-mp.add_key_binding(nil, 'reload', reload_resume)
+mp.add_key_binding(nil, 'reload', function() reload_resume() end)
 
-mp.register_event('start-file', function()
+mp.register_event('start-file', function(event)
+    if reload then
+        if not reload.started and (event and event.playlist_entry_id) == reload.id
+            and mp.get_property('path') == reload.path then
+            reload.started = true
+        else
+            reload = nil
+        end
+    end
     local new_url = get_url()
     local url_changed = current_url ~= new_url
     current_url = new_url
@@ -1179,8 +1233,8 @@ mp.register_event('start-file', function()
 end)
 
 mp.add_hook('on_load', 9, function()
-    local path = mp.get_property('path')
-    local data = url_data[path]
+    local url = get_url()
+    local data = url_data[url]
     if not (data and (data.video_active_id ~= nil or data.audio_active_id ~= nil)) then return end
     local format = format_string(data.video_active_id, data.audio_active_id, data.video_formats, data.audio_formats)
     if format and format ~= '' then
@@ -1189,6 +1243,8 @@ mp.add_hook('on_load', 9, function()
 end)
 
 mp.register_script_message('video-format-set', function(url, format_id)
+    if not url or not format_id then return end
+    url = url:gsub('^ytdl://', '')
     menu_close()
     local data = url_data[url]
     local audio_id = data and data.audio_active_id or ''
@@ -1200,6 +1256,8 @@ mp.register_script_message('video-format-set', function(url, format_id)
 end)
 
 mp.register_script_message('audio-format-set', function(url, format_id)
+    if not url or not format_id then return end
+    url = url:gsub('^ytdl://', '')
     menu_close()
     local data = url_data[url]
     local video_id

@@ -334,29 +334,39 @@ local function add_to_history(path, title, source, thumb, is_update)
     if source == "" then source = source_from_url(path) end
 
     local old_list  = persisted_history or read_history()
+    if is_update then
+        for _, item in ipairs(old_list) do
+            if normalize_url(item.path) == path then
+                item.title, item.source = title, source
+                item.thumb = thumb or item.thumb
+                persisted_history = old_list
+                write_history(old_list)
+                break
+            end
+        end
+        return
+    end
+
     local new_list  = {}
     local norm_path = path  -- already normalized above
 
     local existing_count = 0
     local existing_thumb = nil
-    local existing_time  = os.time()
     for _, item in ipairs(old_list) do
         if normalize_url(item.path) == norm_path then
             existing_count = item.count or 1
             existing_thumb = item.thumb
-            existing_time  = item.time or os.time()
             break
         end
     end
-    local new_count = is_update and (existing_count > 0 and existing_count or 1) or (existing_count + 1)
     local final_thumb = thumb or existing_thumb
 
     table.insert(new_list, {
         title  = title,
         source = source,
         path   = path,
-        time   = is_update and existing_time or os.time(),
-        count  = new_count,
+        time   = os.time(),
+        count  = existing_count + 1,
         thumb  = final_thumb,
     })
 
@@ -738,7 +748,7 @@ local function play_selected()
     if not item or not item.path then close_menu(); return end
     local path = item.path
     close_menu()
-    mp.commandv("loadfile", path, "replace")
+    if mp.commandv("loadfile", path, "replace") then mp.set_property_bool("pause", false) end
 end
 
 local function delete_selected()

@@ -259,7 +259,7 @@ local function draw()
     if not (sb and want) then return end
     local k, tile = locate(want.t)
     local s = sheets[k]
-    if not (s and s.state == "ready") then return end
+    if not (s and s.state == "ready") then return remove_overlay() end
     use_clock = use_clock + 1
     s.used = use_clock
     local key = k .. ":" .. tile .. ":" .. want.x .. ":" .. want.y

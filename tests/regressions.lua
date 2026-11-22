@@ -33,7 +33,7 @@ local function fixture(name, init_cb)
     end
     m.command_native_async=function(a,cb) local j={args=a.args,cb=cb,cmd=a}; s.jobs[#s.jobs+1]=j; return j end
     m.abort_async_command=function() s.aborted=(s.aborted or 0)+1 end
-    m.commandv=function(...) s.commands[#s.commands+1]={...} end
+    m.commandv=function(...) s.commands[#s.commands+1]={...}; return true end
     m.command=m.commandv
     m.register_event=function(k,cb) s.events[k]=cb end
     m.unregister_event=function(cb) for k,v in pairs(s.events) do if v==cb then s.events[k]=nil end end end
@@ -134,7 +134,7 @@ local function fixture(name, init_cb)
     end
     if init_cb then init_cb(s, m) end
     dofile(root..name)
-    function s:event(k) if self.events[k] then self.events[k]() end end
+    function s:event(k, event) if self.events[k] then self.events[k](event) end end
     function s:hook(k) if self.hooks[k] then self.hooks[k]() end end
     function s:fire(delay)
         local pending={}
@@ -213,6 +213,17 @@ local function run()
     s.props.path=a; s:event('start-file'); s:event('file-loaded')
     s.props.path=b; s:event('start-file'); s:fire(0.5)
     check('File switch cancels delayed seek',#s.commands==1)
+
+    s=fixture('clipboard.lua')
+    local signed_url='https://example.com/video?index=3&start=0&token=example'
+    s.props['clipboard/text']=signed_url; s.messages['clipboard-paste']()
+    check('Non-YouTube playback parameters survive paste',s.commands[1][2]==signed_url)
+    s.props.pause=true
+    s.props['clipboard/text']='"C:/Test Clips/movie.mp4"'; s.messages['clipboard-paste']()
+    check('Quoted local path pastes and starts playing',s.commands[2][2]=='C:/Test Clips/movie.mp4' and s.props.pause==false)
+    s.props['clipboard/text']=a..'&t=1h'; s.messages['clipboard-paste']()
+    s.props.path=a; s:event('start-file'); s:event('file-loaded'); s:fire(0.5)
+    check('An hours-only timestamp uses an exact seek',s.commands[4][2]=='3600' and s.commands[4][3]=='absolute+exact')
 
     s=fixture('pip_manager.lua'); s.props.fullscreen=true; s.messages['pip-managed']()
     s.observers[#s.observers].cb('fullscreen',false)
@@ -365,6 +376,14 @@ local function run()
     local hist_data = s.storage['mock/mpv-history.txt'] or ''
     check('Delete preserves background recorded entry', hist_data:find('BBBBBBBBBBB', 1, true) ~= nil and hist_data:find('AAAAAAAAAAA', 1, true) == nil)
 
+    s=fixture('history_menu.lua')
+    s.props.path='D:/Media/example.mp4'; s:event('file-loaded'); s:fire(2)
+    local late_job=s.jobs[1]
+    s.key_bindings['show_history'](); s.key_bindings['history_delete']()
+    s.files[late_job.args[#late_job.args]]={is_file=true,size=300*168*4}
+    late_job.cb(true,{status=0})
+    check('A late thumbnail cannot recreate a deleted history entry',s.storage['mock/mpv-history.txt']=='')
+
     -- [P2] history_menu: Keep thumbnail IDs within mpv supported range 0..63
     s=fixture('history_menu.lua', function(s)
         s.props['osd-width'] = 3840; s.props['osd-height'] = 2160
@@ -398,7 +417,8 @@ local function run()
     s:event('start-file')
     s.messages['video-format-set'](a, 'bestvideo[height<=720]')
     s:hook('on_load')
-    check('Quality menu sets specific video format', s.props['file-local-options/ytdl-format'] == 'bestvideo[height<=720]+(bestaudio/best)')
+    check('Quality menu falls back to a combined format at the selected height',
+        s.props['file-local-options/ytdl-format'] == 'bestvideo[height<=720]+(bestaudio/best)/best[height<=720]')
     s.messages['video-format-set'](a, '')
     s:hook('on_load')
     check('Quality menu Auto restores configured format', s.props['file-local-options/ytdl-format'] == 'bestvideo[height<=1080]+bestaudio/best')
@@ -425,6 +445,37 @@ local function run()
     s:hook('on_load')
     local fmt = s.props['file-local-options/ytdl-format'] or ''
     check('Changing only audio preserves 1080p video quality', fmt:find('1080') ~= nil and fmt:find('acodec^=opus', 1, true) ~= nil and fmt:find('2160') == nil and fmt:find('4320') == nil)
+
+    s=fixture('quality-menu.lua', function(s)
+        s.props.path = 'ytdl://' .. a
+        s.props['playlist-pos'] = 0
+        s.props['playlist/0/id'] = 42
+        s.props.seekable = true
+        s.props['time-pos'] = 12
+    end)
+    s:event('start-file', {playlist_entry_id=42})
+    s.messages['video-format-set']('ytdl://' .. a, 'bestvideo[height<=720]')
+    check('A quality change reloads an explicit ytdl URL',s.commands[#s.commands][1]=='playlist-play-index')
+    s:event('start-file', {playlist_entry_id=42})
+    s:hook('on_load')
+    check('The explicit ytdl URL gets its selected format',s.props['file-local-options/ytdl-format']:find('height<=720',1,true))
+    s.props['playlist-pos'] = -1
+    s.props.playlist = {{id=42}}
+    s:event('end-file', {playlist_entry_id=42, reason='error'})
+    check('Failed format switches retry the same entry from idle',
+        s.commands[#s.commands][1]=='playlist-play-index' and s.commands[#s.commands][2]=='0')
+    s.props['playlist-pos'] = 0
+    s:event('start-file', {playlist_entry_id=42})
+    s.props['file-local-options/ytdl-format'] = nil
+    s:hook('on_load')
+    check('The recovery attempt uses the original selector',s.props['file-local-options/ytdl-format']==nil)
+    s:event('end-file', {playlist_entry_id=42, reason='error'})
+    local command_count = #s.commands
+    s.props.path = b
+    s.props['playlist/0/id'] = 43
+    s:event('start-file', {playlist_entry_id=43})
+    s:event('file-loaded')
+    check('A failed reload never seeks the next file', #s.commands==command_count)
     -- [Perf] youtube-channel-next shares channel video list with history_menu via user-data
     local s_next = fixture('youtube-channel-next.lua')
     shared(s_next, a); start(s_next, a)
@@ -605,6 +656,12 @@ local function run()
     sb_done(s,pending)
     check('Stale conversion after file change draws nothing and is deleted',#sb_jobs(s,'overlay-add')==before
         and s.removed_files[#s.removed_files]==sb_out(pending) and sb_info(s).disabled==true)
+
+    s=sbstart(a,{['demuxer-via-network']=true,[result_key]=sb_json(a)})
+    s.messages.thumb('100','50','60')
+    sb_done(s,sb_jobs(s,'subprocess')[1])
+    s.messages.thumb('500','50','60')
+    check('Moving onto an uncached sheet clears the previous thumbnail',#sb_jobs(s,'overlay-remove')==1)
 
     s=sbstart(a,{['demuxer-via-network']=true,[result_key]=sb_json(a)})
     s.messages.thumb('0','0','0')

@@ -3,8 +3,8 @@
 -- Triggered via input.conf: Ctrl+v → script-message clipboard-paste
 --
 -- Behaviour:
---   • Strips all known tracking garbage (si, pp, fbclid, utm_*, etc.)
---   • Detects YouTube/generic ?t= / ?start= timestamp → strips from URL,
+--   • Removes tracking parameters from YouTube links.
+--   • Detects YouTube t/start timestamps → strips from URL,
 --     stores the clean base URL, then seeks AFTER the file has loaded.
 --   • History deduplication works on the clean base URL (no timestamp drift).
 --   • All paste notifications appear CENTERED on screen (both axes).
@@ -84,73 +84,48 @@ local function display_url(url)
 end
 
 -- ─────────────────────────────────────────────────────────────────────────────
--- TIMESTAMP PARSER
--- Handles all YouTube timestamp formats:
---   ?t=120        → plain seconds
---   ?t=120s       → seconds with suffix
---   ?t=2m30s      → minutes + seconds
---   ?t=1h20m30s   → hours + minutes + seconds
---   ?start=90     → alternate param name
--- Returns: number (seconds) or nil
--- ─────────────────────────────────────────────────────────────────────────────
-local function extract_timestamp(url)
-    local raw = url:match("[?&]t=([^&]+)") or url:match("[?&]start=([^&]+)")
-    if not raw then return nil end
-
-    -- floor: "%d" in string.format errors on non-integral numbers like ?t=90.5
-    local plain = tonumber(raw)
-    if plain then return math.floor(plain) end
-
-    local s_only = raw:match("^(%d+)s$")
-    if s_only then return tonumber(s_only) end
-
-    local h, m, s = raw:match("^(%d+)h(%d+)m(%d+)s$")
-    if h then return tonumber(h) * 3600 + tonumber(m) * 60 + tonumber(s) end
-
-    local hh, mm = raw:match("^(%d+)h(%d+)m$")
-    if hh then return tonumber(hh) * 3600 + tonumber(mm) * 60 end
-
-    local m2, s2 = raw:match("^(%d+)m(%d+)s$")
-    if m2 then return tonumber(m2) * 60 + tonumber(s2) end
-
-    local m3 = raw:match("^(%d+)m$")
-    if m3 then return tonumber(m3) * 60 end
-
-    local s3 = raw:match("^(%d+)s$")
-    if s3 then return tonumber(s3) end
-
-    return nil
+-- YouTube accepts seconds or ordered h/m/s components.
+local function parse_timestamp(raw)
+    local seconds = tonumber(raw)
+    if not seconds then
+        local rest, total = raw, 0
+        for _, unit in ipairs({{"h", 3600}, {"m", 60}, {"s", 1}}) do
+            local value, suffix = rest:match("^(%d+)" .. unit[1] .. "(.*)$")
+            if value then rest, total = suffix, total + tonumber(value) * unit[2] end
+        end
+        if raw == "" or rest ~= "" then return nil end
+        seconds = total
+    end
+    if seconds >= 0 and seconds < math.huge then return math.floor(seconds) end
 end
 
--- ─────────────────────────────────────────────────────────────────────────────
--- URL CLEANER
--- Returns: clean_url (string), timestamp_secs (number or nil)
---
--- Pass 1 – extract timestamp params (t, start); we seek manually.
--- Pass 2 – strip tracking garbage (si, pp, fbclid, utm_*).
--- ─────────────────────────────────────────────────────────────────────────────
+local tracking = {si = true, pp = true, fbclid = true}
 local function clean_url(url)
-    if not url:match("^https?://") then
-        return url, nil
+    url = url:match('^"([^"]+)"$') or url
+    local host = url:lower():match("^https?://([^/?#]+)")
+    if not host or not (host == "youtu.be" or host == "youtube.com"
+        or host:match("%.youtube%.com$") or host == "youtube-nocookie.com"
+        or host:match("%.youtube%-nocookie%.com$")) then return url end
+
+    local base, fragment = url:match("^([^#]*)(.*)$")
+    local path, query = base:match("^([^?]*)%?(.*)$")
+    local kept, times = {}, {}
+    for param in (query or ""):gmatch("[^&]+") do
+        local name, value = param:match("^([^=]+)=(.*)$")
+        local timestamp = (name == "t" or name == "start") and parse_timestamp(value)
+        if timestamp then
+            times[name] = times[name] or timestamp
+        elseif not (name and (tracking[name] or name:match("^utm_"))) then
+            kept[#kept + 1] = param
+        end
     end
-
-    local timestamp_secs = extract_timestamp(url)
-
-    local strip_list = { "si", "pp", "fbclid", "t", "start", "list", "index" }
-    for _, param in ipairs(strip_list) do
-        url = url:gsub("%?" .. param .. "=[^&]*&", "?")
-        url = url:gsub("%?" .. param .. "=[^&]*$", "")
-        url = url:gsub("&" .. param .. "=[^&]*", "")
-    end
-
-    url = url:gsub("%?utm_[^=]+=[^&]*&", "?")
-    url = url:gsub("%?utm_[^=]+=[^&]*$", "")
-    url = url:gsub("&utm_[^=]+=[^&]*", "")
-
-    return url, timestamp_secs
+    local fragment_time = fragment:match("^#t=(.+)$")
+    fragment_time = fragment_time and parse_timestamp(fragment_time)
+    if fragment_time then fragment = "" end
+    local clean = (path or base) .. (#kept > 0 and "?" .. table.concat(kept, "&") or "") .. fragment
+    return clean, times.t or times.start or fragment_time
 end
 
--- ─────────────────────────────────────────────────────────────────────────────
 -- CLIPBOARD PASTE HANDLER
 -- ─────────────────────────────────────────────────────────────────────────────
 local pending_seek, pending_seek_timer, pending_url
@@ -188,8 +163,7 @@ local function play_url(raw)
                 pending_seek_timer = nil
                 if pending_url ~= final_url or mp.get_property("path") ~= final_url then return end
                 pending_url = nil
-                mp.commandv("seek", tostring(timestamp_secs), "absolute")
-                mp.set_property("pause", "no")
+                mp.commandv("seek", tostring(timestamp_secs), "absolute+exact")
                 -- Replace the loading banner with a seek confirmation
                 local mins = math.floor(timestamp_secs / 60)
                 local secs = timestamp_secs % 60
@@ -213,7 +187,11 @@ local function play_url(raw)
         show_center("Loading…", durl, 3)
     end
 
-    mp.commandv("loadfile", final_url)
+    if mp.commandv("loadfile", final_url, "replace") then
+        mp.set_property_bool("pause", false)
+    else
+        cancel_pending_seek()
+    end
 end
 
 -- Native, synchronous, and effectively free — no subprocess involved.
